@@ -131,12 +131,12 @@
 
   /* ---- 分段切換 ---- */
   .seg {
-    position: relative; display: grid; grid-template-columns: repeat(3, 1fr);
+    position: relative; display: grid; grid-template-columns: repeat(4, 1fr);
     background: var(--sec); border-radius: 11px; padding: 3px;
   }
   .seg-thumb {
     position: absolute; top: 3px; bottom: 3px; left: 3px;
-    width: calc((100% - 6px) / 3); border-radius: 9px; background: var(--card);
+    width: calc((100% - 6px) / 4); border-radius: 9px; background: var(--card);
     box-shadow: 0 1px 3px rgba(0,0,0,.12);
     transition: transform .28s cubic-bezier(.3,.7,.2,1);
   }
@@ -212,6 +212,24 @@
   .day.last small { font-size: 11px; opacity: .7; font-weight: 400; }
   .day:active { transform: scale(.94); }
 
+  /* ---- 指定日期：月曆 ---- */
+  .cal-head { display: grid; grid-template-columns: 44px 1fr 44px; align-items: center; margin-bottom: 8px; }
+  .cal-head b { text-align: center; font-size: 16px; }
+  .cal-nav {
+    height: 38px; border-radius: 10px; border: 1.5px solid var(--line); background: var(--bg);
+    font-size: 20px; line-height: 1; padding: 0;
+  }
+  .cal-nav:disabled { opacity: .3; }
+  .cal-week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; margin-bottom: 6px; }
+  .cal-week span { text-align: center; font-size: 12px; color: var(--hint); }
+  .cal-week span:first-child, .cal-week span:last-child { color: var(--danger); opacity: .8; }
+  @media (max-width: 360px) { .cal-week { gap: 4px; } }
+  .day.blank { visibility: hidden; }
+  .day:disabled { opacity: .28; }
+  .day.today:not([aria-pressed="true"]) { border-color: var(--accent); color: var(--accent); }
+  .cal-picked { margin: 12px 2px 0; font-size: 13.5px; color: var(--hint); min-height: 1.4em; }
+  .cal-picked b { color: var(--text); font-weight: 600; }
+
   .warn {
     margin: 12px 2px 0; padding: 9px 11px; border-radius: 10px; font-size: 13px;
     background: var(--accent-soft); color: var(--text);
@@ -279,6 +297,7 @@
           <div class="seg-thumb" id="thumb"></div>
           <button type="button" data-kind="daily" aria-pressed="true">每天</button>
           <button type="button" data-kind="once" aria-pressed="false">單次</button>
+          <button type="button" data-kind="dates" aria-pressed="false">選日期</button>
           <button type="button" data-kind="monthly" aria-pressed="false">每月</button>
         </div>
         <p class="seg-note" id="segNote"></p>
@@ -309,6 +328,19 @@
           <span class="dow" id="dateDow"></span>
         </label>
         <div class="chips" id="dateChips"></div>
+      </section>
+
+      <section class="card reveal panel" id="p-dates" hidden>
+        <div class="label"><span>點選要提醒的日子</span><span class="aside" id="cCount">可以複選、可以翻月</span></div>
+        <div class="cal-head">
+          <button type="button" class="cal-nav" id="calPrev" aria-label="上個月">‹</button>
+          <b id="calTitle"></b>
+          <button type="button" class="cal-nav" id="calNext" aria-label="下個月">›</button>
+        </div>
+        <div class="cal-week"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div>
+        <div class="days" id="cal"></div>
+        <p class="cal-picked" id="calPicked"></p>
+        <div class="chips"><button type="button" class="chip" id="calClear">清除</button></div>
       </section>
 
       <section class="card reveal panel" id="p-monthly" hidden>
@@ -428,8 +460,12 @@
     start: today,
     days: 7,
     date: today,
-    mdays: new Set()
+    mdays: new Set(),
+    picked: new Set(),          // 指定日期（ISO 字串）
+    calMonth: today.slice(0, 7) // 月曆目前顯示的月份 YYYY-MM
   };
+  // 跟 bot 端 webform.MAX_DATES 與「一年內」一致：最多翻到 11 個月後，最遠那天也不會超過 366 天
+  var MAX_PICK = 31, HORIZON_MONTHS = 11;
 
   $("group").textContent = GROUP;
 
@@ -453,10 +489,11 @@
   });
 
   // ---- 類型 ----
-  var KINDS = ["daily", "once", "monthly"];
+  var KINDS = ["daily", "once", "dates", "monthly"];
   var NOTES = {
     daily: "連續幾天、每天同一個時間提醒，期間跑完就自動從清單消失。",
     once: "只提醒一次。",
+    dates: "在月曆上點幾天，這幾天同一個時間提醒，最後一天過完就自動從清單消失。",
     monthly: "每個月固定幾號提醒，不會過期，要停再用 /del 刪掉。"
   };
   var segButtons = document.querySelectorAll(".seg button");
@@ -515,6 +552,61 @@
   });
   $("presetClear").addEventListener("click", function () { state.mdays = new Set(); haptic(); render(); });
 
+  // ---- 指定日期：月曆 ----
+  var calEl = $("cal");
+  function monthAdd(ym, n) {
+    var y = Number(ym.slice(0, 4)), m = Number(ym.slice(5, 7)) - 1 + n;
+    y += Math.floor(m / 12); m = ((m % 12) + 12) % 12;
+    return y + "-" + pad(m + 1);
+  }
+  function drawCalendar() {
+    var now = zoned().date, ym = state.calMonth;
+    var y = Number(ym.slice(0, 4)), m = Number(ym.slice(5, 7));
+    $("calTitle").textContent = y + " 年 " + m + " 月";
+    $("calPrev").disabled = ym <= now.slice(0, 7);
+    $("calNext").disabled = ym >= monthAdd(now.slice(0, 7), HORIZON_MONTHS);
+    calEl.innerHTML = "";
+    var first = toDate(ym + "-01"), lead = first.getUTCDay();
+    var days = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    for (var i = 0; i < lead; i++) {
+      var blank = document.createElement("span");
+      blank.className = "day blank";
+      calEl.appendChild(blank);
+    }
+    for (var d = 1; d <= days; d++) {
+      (function (iso, d) {
+        var b = document.createElement("button");
+        b.type = "button";
+        b.className = "day" + (iso === now ? " today" : "");
+        b.textContent = d;
+        b.disabled = iso < now;
+        b.setAttribute("aria-pressed", String(state.picked.has(iso)));
+        b.setAttribute("aria-label", mdw(iso));
+        b.addEventListener("click", function () {
+          if (state.picked.has(iso)) state.picked.delete(iso);
+          else if (state.picked.size < MAX_PICK) state.picked.add(iso);
+          haptic();
+          render();
+        });
+        calEl.appendChild(b);
+      })(ym + "-" + pad(d), d);
+    }
+  }
+  $("calPrev").addEventListener("click", function () { state.calMonth = monthAdd(state.calMonth, -1); haptic(); render(); });
+  $("calNext").addEventListener("click", function () { state.calMonth = monthAdd(state.calMonth, 1); haptic(); render(); });
+  $("calClear").addEventListener("click", function () { state.picked = new Set(); haptic(); render(); });
+
+  function pickedSorted() { return Array.from(state.picked).sort(); }
+  // 「12/3、5、12、1/2」：同一個月只寫日，換月才寫月份（跟 bot 的 /list 一樣）
+  function formatPicked(list) {
+    var out = [], prev = "";
+    list.forEach(function (iso) {
+      out.push(prev && iso.slice(0, 7) === prev.slice(0, 7) ? String(Number(iso.slice(8))) : md(iso));
+      prev = iso;
+    });
+    return out.join("、");
+  }
+
   // ---- 時間 ----
   var timeEl = $("time");
   timeEl.value = state.time;
@@ -553,6 +645,11 @@
       if (state.date === now.date && state.time <= now.time) return "今天 " + state.time + " 已經過了，改個時間或日期吧。";
     }
     if (state.kind === "monthly" && !state.mdays.size) return "每月至少選一天。";
+    if (state.kind === "dates") {
+      if (!state.picked.size) return "在月曆上點選要提醒的日子。";
+      if (pickedSorted()[0] < now.date) return "選到已經過去的日期了，請取消它。";
+      if (state.picked.has(now.date) && state.time <= now.time) return "今天 " + state.time + " 已經過了，請取消今天或改時間。";
+    }
     return "";
   }
 
@@ -561,6 +658,7 @@
     if (state.kind === "daily") { p.start = state.start; p.days = state.days; }
     if (state.kind === "once") { p.date = state.date; }
     if (state.kind === "monthly") { p.days = Array.from(state.mdays).sort(function (a, b) { return a - b; }); }
+    if (state.kind === "dates") { p.dates = pickedSorted(); }
     return p;
   }
 
@@ -594,6 +692,18 @@
     $("mCount").textContent = state.mdays.size ? "已選 " + formatMonthDays(state.mdays) : "可以複選";
     $("tailWarn").hidden = !(state.kind === "monthly" && skipsMonthEnd(state.mdays));
 
+    drawCalendar();
+    var picked = pickedSorted();
+    $("cCount").textContent = picked.length
+      ? "已選 " + picked.length + " 天" + (picked.length >= MAX_PICK ? "（上限）" : "")
+      : "可以複選、可以翻月";
+    $("calPicked").innerHTML = "";
+    if (picked.length) {
+      var lbl = document.createElement("b");
+      lbl.textContent = formatPicked(picked);
+      $("calPicked").append("已選：", lbl);
+    }
+
     document.querySelectorAll(".chip").forEach(function (c) {
       if (c._isOn) c.setAttribute("aria-pressed", String(c._isOn()));
     });
@@ -608,6 +718,12 @@
     } else if (state.kind === "once") {
       kindLabel = "單次";
       rule = validISO(state.date) ? mdw(state.date) : "";
+    } else if (state.kind === "dates") {
+      var pk = pickedSorted();
+      kindLabel = "指定日期 · " + pk.length + " 天";
+      rule = pk.length
+        ? (pk.length <= 3 ? pk.map(mdw).join("、") : formatPicked(pk))
+        : "還沒選日期";
     } else {
       kindLabel = "每月";
       var md_ = formatMonthDays(state.mdays);
